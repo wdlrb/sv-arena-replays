@@ -1,0 +1,134 @@
+name: Record SV AiRENA 1700+ Replays (Temp Buffer)
+
+on:
+  schedule:
+    # Off-peak 30-min cadence; polls every 90s for 28 min to catch 100% of games inside SV AiRENA's ~6-min window
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      min_elo:
+        description: "Minimum Elo for recorded games"
+        required: false
+        default: "1700"
+        type: string
+      poll_minutes:
+        description: "Minutes to continuously poll (330 = 5.5h burst, 28 = standard window)"
+        required: false
+        default: "330"
+        type: string
+      poll_interval:
+        description: "Seconds between polls"
+        required: false
+        default: "90"
+        type: string
+
+# Read-only permissions on this public repo: NEVER commits any data here
+permissions:
+  contents: read
+
+concurrency:
+  group: record-sv-arena-replays
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Checkout recorder script
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Restore seen game IDs cache (dedup only, no data in git)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/arena_seen_ids.txt
+          key: arena-seen-ids-${{ github.run_id }}
+          restore-keys: |
+            arena-seen-ids-
+
+      - name: Record 1700+ SV AiRENA replays into /tmp/arena_batch
+        env:
+          MIN_ELO: ${{ inputs.min_elo || '1700' }}
+          POLL_MINUTES: ${{ github.event_name == 'schedule' && '28' || (inputs.poll_minutes || '330') }}
+          POLL_INTERVAL: ${{ inputs.poll_interval || '90' }}
+        run: |
+          python3 -u collect.py \
+            --out-dir /tmp/arena_batch \
+            --seen-file /tmp/arena_seen_ids.txt \
+            --min-elo "${MIN_ELO}" \
+            --poll-minutes "${POLL_MINUTES}" \
+            --poll-interval "${POLL_INTERVAL}"
+
+      - name: Optional direct push to private repo (if PRIVATE_REPO_TOKEN secret is configured)
+        id: priv_sync
+        if: always()
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          PRIVATE_REPO: ${{ vars.PRIVATE_REPO || 'wdlrb/sv' }}
+          PRIVATE_BRANCH: ${{ vars.PRIVATE_BRANCH || 'arena-replays' }}
+        run: |
+          if [ -z "${PRIVATE_REPO_TOKEN}" ]; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          COUNT=$(find /tmp/arena_batch/raw -maxdepth 1 -name '*.json.gz' 2>/dev/null | wc -l)
+          if [ "${COUNT}" -eq 0 ]; then
+            echo "No new replays in batch; skipping private sync."
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          REPO_URL="https://x-access-token:${PRIVATE_REPO_TOKEN}@github.com/${PRIVATE_REPO}.git"
+          git clone --depth 1 --branch "${PRIVATE_BRANCH}" --single-branch "${REPO_URL}" /tmp/priv_repo
+          mkdir -p /tmp/priv_repo/data/arena_replays/raw
+          cp -n /tmp/arena_batch/raw/*.json.gz /tmp/priv_repo/data/arena_replays/raw/ || true
+          if [ -f /tmp/arena_batch/raw/_leaderboard_cache.json ]; then
+            cp /tmp/arena_batch/raw/_leaderboard_cache.json /tmp/priv_repo/data/arena_replays/raw/
+          fi
+          cd /tmp/priv_repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f data/arena_replays/raw
+          if ! git diff --cached --quiet; then
+            git commit -m "arena-replays: +${COUNT} games from temp recorder"
+            git push origin "HEAD:${PRIVATE_BRANCH}"
+          fi
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload short-lived temporary artifact (auto-expires in 3 days; skipped if synced privately)
+        if: always() && steps.priv_sync.outputs.pushed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: arena-temp-batch-${{ github.run_id }}
+          path: /tmp/arena_batch
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Write job summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          from pathlib import Path
+          sp = Path("/tmp/arena_batch/stats.json")
+          out = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          if not sp.exists():
+              out.write_text("No batch stats produced.\n")
+              raise SystemExit(0)
+          d = json.loads(sp.read_text(encoding="utf-8"))
+          lines = [
+              "## SV AiRENA 1700+ Temporary Batch",
+              "",
+              f"- **New games in this batch:** `{d.get('batch_games', 0)}`",
+              f"- **Unique game IDs seen (cache):** `{d.get('total_seen_ids', 0)}`",
+              f"- **Updated (UTC):** `{d.get('updated_utc', '')}`",
+              "",
+              "### High-Elo Seats Captured in Batch",
+              "| Bot | Games |",
+              "| --- | ---: |",
+          ]
+          for bot, cnt in (d.get("high_elo_seats_by_bot") or {}).items():
+              lines.append(f"| `{bot}` | {cnt} |")
+          out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          EOF

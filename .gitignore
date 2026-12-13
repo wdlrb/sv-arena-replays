@@ -1,0 +1,5 @@
+replays/
+*.json.gz
+seen_ids.txt
+__pycache__/
+*.py[cod]
