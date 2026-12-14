@@ -2,8 +2,9 @@ name: Record SV AiRENA 1700+ Replays (Temp Buffer)
 
 on:
   schedule:
-    # Off-peak 30-min cadence; polls every 90s for 28 min to catch 100% of games inside SV AiRENA's ~6-min window
-    - cron: "7,37 * * * *"
+    # Off-peak 15-min ticks + 5.5h per run + concurrency queueing (1 active + 1 pending)
+    # => even if GitHub drops 90% of cron ticks, a successor stays queued for continuous 24/7 recording
+    - cron: "3,18,33,48 * * * *"
   workflow_dispatch:
     inputs:
       min_elo:
@@ -12,7 +13,7 @@ on:
         default: "1700"
         type: string
       poll_minutes:
-        description: "Minutes to continuously poll (330 = 5.5h burst, 28 = standard window)"
+        description: "Minutes to continuously poll per leg (max 330 under GitHub's 6h job cap)"
         required: false
         default: "330"
         type: string
@@ -51,7 +52,7 @@ jobs:
       - name: Record 1700+ SV AiRENA replays into /tmp/arena_batch
         env:
           MIN_ELO: ${{ inputs.min_elo || '1700' }}
-          POLL_MINUTES: ${{ github.event_name == 'schedule' && '28' || (inputs.poll_minutes || '330') }}
+          POLL_MINUTES: ${{ inputs.poll_minutes || '330' }}
           POLL_INTERVAL: ${{ inputs.poll_interval || '90' }}
         run: |
           python3 -u collect.py \
